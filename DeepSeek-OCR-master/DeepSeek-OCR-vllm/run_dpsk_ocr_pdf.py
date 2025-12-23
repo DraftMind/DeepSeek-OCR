@@ -3,6 +3,8 @@ import fitz
 import img2pdf
 import io
 import re
+import argparse
+from pathlib import Path
 from tqdm import tqdm
 import torch
 from concurrent.futures import ThreadPoolExecutor
@@ -28,20 +30,21 @@ from process.image_process import DeepseekOCRProcessor
 
 ModelRegistry.register_model("DeepseekOCRForCausalLM", DeepseekOCRForCausalLM)
 
-
-llm = LLM(
-    model=MODEL_PATH,
-    hf_overrides={"architectures": ["DeepseekOCRForCausalLM"]},
-    block_size=256,
-    enforce_eager=False,
-    trust_remote_code=True, 
-    max_model_len=8192,
-    swap_space=0,
-    max_num_seqs=MAX_CONCURRENCY,
-    tensor_parallel_size=1,
-    gpu_memory_utilization=0.9,
-    disable_mm_preprocessor_cache=True
-)
+def build_llm(model_path: str) -> LLM:
+    """Build vLLM instance. Kept as a function so CLI args can override MODEL_PATH."""
+    return LLM(
+        model=model_path,
+        hf_overrides={"architectures": ["DeepseekOCRForCausalLM"]},
+        block_size=256,
+        enforce_eager=False,
+        trust_remote_code=True,
+        max_model_len=8192,
+        swap_space=0,
+        max_num_seqs=MAX_CONCURRENCY,
+        tensor_parallel_size=1,
+        gpu_memory_utilization=0.9,
+        disable_mm_preprocessor_cache=True,
+    )
 
 logits_processors = [NoRepeatNGramLogitsProcessor(ngram_size=20, window_size=50, whitelist_token_ids= {128821, 128822})] #window for fast；whitelist_token_ids: <td>,</td>
 
@@ -148,7 +151,7 @@ def extract_coordinates_and_label(ref_text, image_width, image_height):
     return (label_type, cor_list)
 
 
-def draw_bounding_boxes(image, refs, jdx):
+def draw_bounding_boxes(image, refs, jdx, images_dir: str | None = None):
 
     image_width, image_height = image.size
     img_draw = image.copy()
@@ -183,7 +186,8 @@ def draw_bounding_boxes(image, refs, jdx):
                     if label_type == 'image':
                         try:
                             cropped = image.crop((x1, y1, x2, y2))
-                            cropped.save(f"{OUTPUT_PATH}/images/{jdx}_{img_idx}.jpg")
+                            if images_dir is not None:
+                                cropped.save(f"{images_dir}/{jdx}_{img_idx}.jpg")
                         except Exception as e:
                             print(e)
                             pass
@@ -215,8 +219,8 @@ def draw_bounding_boxes(image, refs, jdx):
     return img_draw
 
 
-def process_image_with_refs(image, ref_texts, jdx):
-    result_image = draw_bounding_boxes(image, ref_texts, jdx)
+def process_image_with_refs(image, ref_texts, jdx, images_dir: str | None = None):
+    result_image = draw_bounding_boxes(image, ref_texts, jdx, images_dir=images_dir)
     return result_image
 
 
@@ -230,101 +234,131 @@ def process_single_image(image):
     return cache_item
 
 
-if __name__ == "__main__":
+def process_pdf(input_pdf_path: str, output_dir: str, llm: LLM) -> None:
+    """Process a single PDF file and write outputs into output_dir."""
+    print(f"{Colors.RED}PDF loading .....{Colors.RESET} {input_pdf_path}")
 
-    os.makedirs(OUTPUT_PATH, exist_ok=True)
-    os.makedirs(f'{OUTPUT_PATH}/images', exist_ok=True)
-    
-    print(f'{Colors.RED}PDF loading .....{Colors.RESET}')
+    images = pdf_to_images_high_quality(input_pdf_path)
 
+    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:
+        batch_inputs = list(
+            tqdm(
+                executor.map(process_single_image, images),
+                total=len(images),
+                desc=f"Pre-processed images ({Path(input_pdf_path).name})",
+            )
+        )
 
-    images = pdf_to_images_high_quality(INPUT_PATH)
+    outputs_list = llm.generate(batch_inputs, sampling_params=sampling_params)
 
-
-    prompt = PROMPT
-
-    # batch_inputs = []
-
-    with ThreadPoolExecutor(max_workers=NUM_WORKERS) as executor:  
-        batch_inputs = list(tqdm(
-            executor.map(process_single_image, images),
-            total=len(images),
-            desc="Pre-processed images"
-        ))
-
-
-    # for image in tqdm(images):
-
-    #     prompt_in = prompt
-    #     cache_list = [
-    #         {
-    #             "prompt": prompt_in,
-    #             "multi_modal_data": {"image": DeepseekOCRProcessor().tokenize_with_images(images = [image], bos=True, eos=True, cropping=CROP_MODE)},
-    #         }
-    #     ]
-    #     batch_inputs.extend(cache_list)
-
-
-    outputs_list = llm.generate(
-        batch_inputs,
-        sampling_params=sampling_params
-    )
-
-
-    output_path = OUTPUT_PATH
-
+    output_path = output_dir
     os.makedirs(output_path, exist_ok=True)
 
+    input_name = Path(input_pdf_path).stem
+    mmd_det_path = str(Path(output_path) / f"{input_name}_det.mmd")
+    mmd_path = str(Path(output_path) / f"{input_name}.mmd")
+    pdf_out_path = str(Path(output_path) / f"{input_name}_layouts.pdf")
 
-    mmd_det_path = output_path + '/' + INPUT_PATH.split('/')[-1].replace('.pdf', '_det.mmd')
-    mmd_path = output_path + '/' + INPUT_PATH.split('/')[-1].replace('pdf', 'mmd')
-    pdf_out_path = output_path + '/' + INPUT_PATH.split('/')[-1].replace('.pdf', '_layouts.pdf')
-    contents_det = ''
-    contents = ''
+    images_dir = str(Path(output_path) / "images" / input_name)
+    os.makedirs(images_dir, exist_ok=True)
+
+    contents_det = ""
+    contents = ""
     draw_images = []
     jdx = 0
     for output, img in zip(outputs_list, images):
         content = output.outputs[0].text
 
-        if '<｜end▁of▁sentence｜>' in content: # repeat no eos
-            content = content.replace('<｜end▁of▁sentence｜>', '')
+        if "<｜end▁of▁sentence｜>" in content:  # repeat no eos
+            content = content.replace("<｜end▁of▁sentence｜>", "")
         else:
             if SKIP_REPEAT:
                 continue
 
-        
-        page_num = f'\n<--- Page Split --->'
-
-        contents_det += content + f'\n{page_num}\n'
+        page_num = f"\n<--- Page Split --->"
+        contents_det += content + f"\n{page_num}\n"
 
         image_draw = img.copy()
-
         matches_ref, matches_images, mathes_other = re_match(content)
-        # print(matches_ref)
-        result_image = process_image_with_refs(image_draw, matches_ref, jdx)
-
-
+        result_image = process_image_with_refs(image_draw, matches_ref, jdx, images_dir=images_dir)
         draw_images.append(result_image)
 
-
         for idx, a_match_image in enumerate(matches_images):
-            content = content.replace(a_match_image, f'![](images/' + str(jdx) + '_' + str(idx) + '.jpg)\n')
+            # Put images under a per-PDF subfolder to avoid collisions when processing a directory.
+            content = content.replace(
+                a_match_image,
+                f"![](images/{input_name}/{jdx}_{idx}.jpg)\n",
+            )
 
         for idx, a_match_other in enumerate(mathes_other):
-            content = content.replace(a_match_other, '').replace('\\coloneqq', ':=').replace('\\eqqcolon', '=:').replace('\n\n\n\n', '\n\n').replace('\n\n\n', '\n\n')
+            content = (
+                content.replace(a_match_other, "")
+                .replace("\\coloneqq", ":=")
+                .replace("\\eqqcolon", "=:")
+                .replace("\n\n\n\n", "\n\n")
+                .replace("\n\n\n", "\n\n")
+            )
 
-
-        contents += content + f'\n{page_num}\n'
-
-
+        contents += content + f"\n{page_num}\n"
         jdx += 1
 
-    with open(mmd_det_path, 'w', encoding='utf-8') as afile:
-        afile.write(contents_det)
+    # with open(mmd_det_path, 'w', encoding='utf-8') as afile:
+    #     afile.write(contents_det)
 
-    with open(mmd_path, 'w', encoding='utf-8') as afile:
+    with open(mmd_path, "w", encoding="utf-8") as afile:
         afile.write(contents)
 
+    # pil_to_pdf_img2pdf(draw_images, pdf_out_path)
 
-    pil_to_pdf_img2pdf(draw_images, pdf_out_path)
+
+if __name__ == "__main__":
+
+    parser = argparse.ArgumentParser(
+        description="DeepSeek-OCR PDF runner (vLLM). Defaults come from config.py, but can be overridden via CLI."
+    )
+    parser.add_argument(
+        "--model",
+        "--model_path",
+        dest="model_path",
+        default=MODEL_PATH,
+        help="Model path (local dir or HF repo). Default: config.MODEL_PATH",
+    )
+    parser.add_argument(
+        "--input",
+        "--input_path",
+        dest="input_path",
+        default=INPUT_PATH,
+        help="Path to input PDF. Default: config.INPUT_PATH",
+    )
+    parser.add_argument(
+        "--output",
+        "--output_path",
+        dest="output_path",
+        default=OUTPUT_PATH,
+        help="Output directory. Default: config.OUTPUT_PATH",
+    )
+    args = parser.parse_args()
+
+    # Override config defaults for this run (some helper funcs reference these globals).
+    MODEL_PATH = args.model_path
+    INPUT_PATH = args.input_path
+    OUTPUT_PATH = args.output_path
+
+    llm = build_llm(MODEL_PATH)
+
+    if not os.path.exists(INPUT_PATH):
+        raise FileNotFoundError(f"Input path not found: {INPUT_PATH}")
+
+    os.makedirs(OUTPUT_PATH, exist_ok=True)
+
+    prompt = PROMPT
+
+    if os.path.isdir(INPUT_PATH):
+        pdfs = sorted([p for p in Path(INPUT_PATH).iterdir() if p.is_file() and p.suffix.lower() == ".pdf"])
+        if not pdfs:
+            raise FileNotFoundError(f"No PDF files found under directory: {INPUT_PATH}")
+        for pdf_path in pdfs:
+            process_pdf(str(pdf_path), OUTPUT_PATH, llm=llm)
+    else:
+        process_pdf(INPUT_PATH, OUTPUT_PATH, llm=llm)
 
