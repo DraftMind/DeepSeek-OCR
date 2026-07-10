@@ -1,3 +1,5 @@
+import os
+
 # TODO: change modes
 # Tiny: base_size = 512, image_size = 512, crop_mode = False
 # Small: base_size = 640, image_size = 640, crop_mode = False
@@ -10,11 +12,11 @@ IMAGE_SIZE = 640
 CROP_MODE = True
 MIN_CROPS= 2
 MAX_CROPS= 6 # max:9; If your GPU memory is small, it is recommended to set it to 6.
-MAX_CONCURRENCY = 100 # If you have limited GPU memory, lower the concurrency count.
+MAX_CONCURRENCY = 8 # If you have limited GPU memory, lower the concurrency count.
 NUM_WORKERS = 64 # image pre-process (resize/padding) workers 
 PRINT_NUM_VIS_TOKENS = False
 SKIP_REPEAT = True
-MODEL_PATH = 'deepseek-ai/DeepSeek-OCR' # change to your model path
+MODEL_PATH = os.environ.get('DEEPSEEK_OCR_MODEL_PATH', '/data3/LLM_models/DeepSeek-OCR') # change to your model path
 
 # TODO: change INPUT_PATH
 # .pdf: run_dpsk_ocr_pdf.py; 
@@ -35,8 +37,3 @@ PROMPT = '<image>\n<|grounding|>Convert the document to markdown.'
 # rec: <image>\nLocate <|ref|>xxxx<|/ref|> in the image.
 # '先天下之忧而忧'
 # .......
-
-
-from transformers import AutoTokenizer
-
-TOKENIZER = AutoTokenizer.from_pretrained(MODEL_PATH, trust_remote_code=True)
